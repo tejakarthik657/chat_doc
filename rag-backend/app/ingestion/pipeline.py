@@ -77,14 +77,22 @@ def extract_tables_as_markdown(page) -> str:
         return ""
 
 
-def extract_pages(file_path: str) -> list[dict]:
+def _open_fitz_doc(file_path: str, file_bytes: bytes | None = None):
+    """Open a PDF from in-memory bytes when available, falling back to disk path."""
+    if file_bytes:
+        return fitz.open(stream=file_bytes, filetype="pdf")
+    return fitz.open(file_path)
+
+
+def extract_pages(file_path: str, file_bytes: bytes | None = None) -> list[dict]:
     """
     Returns list of {page: int, text: str}.
     Preserves page numbers for source citations.
     """
-    doc = fitz.open(file_path)
+    doc = _open_fitz_doc(file_path, file_bytes=file_bytes)
     pages = []
-    file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    byte_size = len(file_bytes) if file_bytes else os.path.getsize(file_path)
+    file_size_mb = byte_size / (1024 * 1024)
     is_cloud = os.environ.get("ENVIRONMENT") == "production" or bool(os.environ.get("PORT")) or bool(os.environ.get("RENDER"))
 
     enable_table_extraction = (not is_cloud) and (file_size_mb < 10.0)
@@ -114,19 +122,41 @@ def groq_vision_ocr(page) -> str:
 
 
 
-def extract_pages_with_ocr(file_path: str) -> list[dict]:
+def _tesseract_cli_ocr(img_bytes: bytes) -> str:
+    """Local Tesseract CLI fallback for scanned PDFs when cloud OCR keys are absent."""
+    import subprocess
+    import shutil
+    if not shutil.which("tesseract"):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["tesseract", "stdin", "stdout", "--psm", "6"],
+            input=img_bytes,
+            capture_output=True,
+            timeout=12,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout.decode("utf-8", errors="replace").strip()
+    except Exception as tess_err:
+        print(f"[OCR Pipeline Warning] Local Tesseract fallback failed: {tess_err}")
+    return ""
+
+
+def extract_pages_with_ocr(file_path: str, file_bytes: bytes | None = None) -> list[dict]:
     """
-    Extracts text from a PDF, page-by-page using a 3-Tier Fallback Pipeline:
+    Extracts text from a PDF, page-by-page using a 4-Tier Fallback Pipeline:
     - Tier 1: PyMuPDF (fitz) native text layer extraction (< 5ms, 0 cost).
     - Tier 2: OCR.space Cloud OCR (free tier 25,000 req/mo).
     - Tier 3: Google Cloud Vision / Groq Vision OCR fallback.
+    - Tier 4: Local Tesseract OCR CLI fallback (built into container).
     """
     from app.core.ocr_space import parse_image_ocr_space
     from app.core.google_vision import parse_image_google_vision
 
-    doc = fitz.open(file_path)
+    doc = _open_fitz_doc(file_path, file_bytes=file_bytes)
     pages = []
-    file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    byte_size = len(file_bytes) if file_bytes else os.path.getsize(file_path)
+    file_size_mb = byte_size / (1024 * 1024)
     is_cloud = os.environ.get("ENVIRONMENT") == "production" or bool(os.environ.get("PORT")) or bool(os.environ.get("RENDER"))
 
     enable_table_extraction = (not is_cloud) and (file_size_mb < 10.0)
@@ -164,6 +194,11 @@ def extract_pages_with_ocr(file_path: str) -> list[dict]:
                         groq_text = groq_vision_ocr(page)
                         if groq_text:
                             text = groq_text.strip()
+                if len(text) < 10:
+                    tess_text = _tesseract_cli_ocr(img_bytes)
+                    if tess_text:
+                        text = tess_text
+                        print(f"[OCR Pipeline] Tier 4 (Tesseract) extracted {len(text)} chars for page {page_num}.")
             except Exception as ocr_e:
                 print(f"[OCR Pipeline Warning] Page {page_num} OCR failed: {ocr_e}")
         
@@ -508,7 +543,8 @@ async def ingest_document(
     file_path: str,
     filename: str,
     doc_id: str,
-    user_id: str
+    user_id: str,
+    file_bytes: bytes | None = None,
 ) -> dict:
     """
     Full ingestion pipeline. Called after the file is saved to disk.
@@ -535,8 +571,8 @@ async def ingest_document(
         if not claimed:
             return {"status": "skipped", "reason": "already claimed or no longer processing"}
 
-        # Step 0: Ensure file exists locally; if missing (e.g. container restart), restore from MongoDB backup
-        if not file_path or not os.path.exists(file_path):
+        # Step 0: Ensure file exists locally or in memory; if missing, restore from MongoDB/Cloudinary
+        if not file_bytes and (not file_path or not os.path.exists(file_path)):
             doc = await documents_col().find_one({"_id": doc_id})
             target_dir = os.path.join(settings.storage_dir, "uploads", user_id)
             os.makedirs(target_dir, exist_ok=True)
@@ -554,29 +590,35 @@ async def ingest_document(
                             async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as dl_client:
                                 r = await dl_client.get(download_url)
                                 if r.status_code == 200:
+                                    file_bytes = r.content
                                     with open(file_path, "wb") as f:
-                                        f.write(r.content)
+                                        f.write(file_bytes)
                                     print(f"[Ingestion] Restored {file_path} from durable object storage.")
                     except Exception as dl_err:
                         print(f"[Ingestion] Durable storage download warning: {dl_err}")
 
         # Step 1: Extract. Instant PyMuPDF extraction (< 50ms)
         pages = []
+        extraction_errors = []
         try:
-            print(f"[Ingestion] Running ultra-fast PyMuPDF extraction for {file_path}...")
-            pages = await asyncio.to_thread(extract_pages, file_path)
+            print(f"[Ingestion] Running ultra-fast PyMuPDF extraction for {file_path} (bytes={len(file_bytes) if file_bytes else 0})...")
+            pages = await asyncio.to_thread(extract_pages, file_path, file_bytes)
             total_chars = sum(len(p.get("text", "")) for p in pages)
             print(f"[Ingestion] Extracted {len(pages)} pages with {total_chars} characters.")
         except Exception as fast_err:
             print(f"[Ingestion] Fast-path PyMuPDF extraction error: {fast_err}")
+            extraction_errors.append(f"PyMuPDF: {fast_err}")
 
         # Fallback ONLY if PDF has virtually zero text (scanned PDF)
         if not pages or sum(len(p.get("text", "")) for p in pages) < 20:
             print(f"[Ingestion] Document appears scanned/image-only. Attempting OCR fallback...")
             try:
-                pages = await asyncio.to_thread(extract_pages_with_ocr, file_path)
+                ocr_pages = await asyncio.to_thread(extract_pages_with_ocr, file_path, file_bytes)
+                if ocr_pages:
+                    pages = ocr_pages
             except Exception as ocr_err:
                 print(f"[Ingestion] OCR fallback error: {ocr_err}")
+                extraction_errors.append(f"OCR: {ocr_err}")
 
         # Step 1.5: YouTube Video Transcript Enrichment
         try:
@@ -587,7 +629,7 @@ async def ingest_document(
             
             # Also extract URI links from PDF annotations
             try:
-                doc_pdf = fitz.open(file_path)
+                doc_pdf = _open_fitz_doc(file_path, file_bytes=file_bytes)
                 for p in doc_pdf:
                     for link in p.get_links():
                         uri = link.get("uri", "")
@@ -618,9 +660,11 @@ async def ingest_document(
         page_count = len(pages)
 
         # Step 2: Semantic Chunking
-        chunks = chunk_pages(pages, doc_id, filename)
+        chunks = chunk_pages(pages, doc_id, filename, min_chunk_length=1)
 
         if not chunks:
+            if extraction_errors:
+                raise ValueError(f"PDF extraction failed: {'; '.join(extraction_errors)}")
             raise ValueError("No extractable text found in PDF. Please ensure the document contains readable text.")
 
         # Step 3+4: Embed + Index (Non-blocking FastEmbed ONNX + BM25)

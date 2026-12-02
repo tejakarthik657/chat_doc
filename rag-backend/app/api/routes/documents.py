@@ -289,7 +289,7 @@ async def upload_document(
 
     async def run_ingest():
         try:
-            await ingest_document(file_path, file.filename, doc_id, user_id)
+            await ingest_document(file_path, file.filename, doc_id, user_id, file_bytes=content)
         except Exception as e:
             print(f"[Document Upload] Ingestion error: {e}")
 
