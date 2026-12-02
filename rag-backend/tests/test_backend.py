@@ -322,6 +322,42 @@ async def test_youtube_capture_falls_back_to_ai_briefing_when_captions_blocked()
     assert "Comprehensive executive analysis" in background_tasks.tasks[0].args[0]
 
 
+@pytest.mark.asyncio
+async def test_pdf_ingestion_extracts_and_marks_document_ready():
+    import fitz
+    from app.ingestion.pipeline import ingest_document
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((50, 50), "VeriDoc Clinical Protocol NB-204: Serum creatinine cutoff is 1.5 mg/dL.")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    documents = MagicMock()
+    documents.find_one_and_update = AsyncMock(return_value={"_id": "pdf-doc-1"})
+    documents.update_one = AsyncMock()
+    chunks = MagicMock()
+    chunks.insert_many = AsyncMock()
+
+    with patch("app.ingestion.pipeline.documents_col", return_value=documents), \
+         patch("app.ingestion.pipeline.chunks_col", return_value=chunks), \
+         patch("app.ingestion.pipeline.build_index", new=AsyncMock()):
+        result = await ingest_document(
+            file_path="nonexistent_ephemeral_path.pdf",
+            filename="protocol.pdf",
+            doc_id="pdf-doc-1",
+            user_id="test-user",
+            file_bytes=pdf_bytes,
+        )
+
+    assert result["status"] == "ready"
+    assert result["pages"] == 1
+    assert result["chunks"] >= 1
+    update_fields = documents.update_one.await_args.args[1]["$set"]
+    assert update_fields["status"] == "ready"
+    assert "NB-204" in update_fields["summary"]
+
+
 
 @pytest.mark.asyncio
 async def test_text_ingestion_indexes_short_notes_and_marks_document_ready():

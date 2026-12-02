@@ -704,7 +704,6 @@ async def ingest_document(
 
         # Step 8.5: Trigger Autonomous Clinical Compliance Watcher (Phase 4 Event-Driven ActionMesh)
         try:
-            import asyncio
             from app.mcp.watcher import compliance_watcher
             asyncio.create_task(
                 compliance_watcher.audit_document_on_ingest(
